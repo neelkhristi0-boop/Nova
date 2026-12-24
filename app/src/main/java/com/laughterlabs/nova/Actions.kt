@@ -13,18 +13,22 @@ import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
 import android.provider.AlarmClock
+import android.provider.ContactsContract.CommonDataKinds.Email
 import android.provider.ContactsContract.CommonDataKinds.Phone
 import android.provider.MediaStore
 import android.provider.Settings
 import android.telephony.SmsManager
 import java.util.Locale
 
-data class Contact(val name: String, val number: String)
+/** sure = this is clearly the person that was meant, so no need to ask. */
+data class Contact(val name: String, val number: String, val sure: Boolean = true)
 
 /** Every concrete thing Boba can do on the phone. Each returns the sentence Boba speaks. */
 object Actions {
 
-    private fun Context.go(i: Intent) = startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    /** The phone-control service may open apps even while Boba is in the background. */
+    private fun Context.go(i: Intent) =
+        (NovaAccessibilityService.instance ?: this).startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
     private fun Context.has(p: String) = checkSelfPermission(p) == PackageManager.PERMISSION_GRANTED
 
     // ---------------------------------------------------------------- apps
@@ -101,9 +105,11 @@ object Actions {
         }
         if (found.isEmpty()) return null
         val n = name.lowercase(Locale.ROOT)
-        return found.firstOrNull { it.name.lowercase(Locale.ROOT) == n }
-            ?: found.firstOrNull { it.name.lowercase(Locale.ROOT).startsWith(n) }
-            ?: found.first()
+        found.firstOrNull { it.name.lowercase(Locale.ROOT) == n }?.let { return it }
+        val best = found.firstOrNull { it.name.lowercase(Locale.ROOT).startsWith(n) } ?: found.first()
+        val onlyOne = found.distinctBy { it.name.lowercase(Locale.ROOT) }.size == 1
+        val wholeWord = best.name.lowercase(Locale.ROOT).split(" ").contains(n.substringBefore(" "))
+        return best.copy(sure = onlyOne && wholeWord)
     }
 
     fun resolveContact(ctx: Context, spoken: String): Contact {
@@ -151,6 +157,25 @@ object Actions {
         return if (autoSend) "Sending on WhatsApp to ${c.name}."
         else "WhatsApp is open with your message, tap send. Turn on phone control and I'll press send for you."
     }
+
+    /** Opens the mail app with everything filled in. You check it and press send. */
+    fun composeMail(ctx: Context, to: String, subject: String, body: String): String {
+        var address = ""
+        if (to.isNotBlank() && ctx.has(Manifest.permission.READ_CONTACTS)) {
+            ctx.contentResolver.query(
+                Email.CONTENT_URI, arrayOf(Email.ADDRESS), "${Email.DISPLAY_NAME_PRIMARY} LIKE ?", arrayOf("%${to.trim()}%"), null,
+            )?.use { if (it.moveToFirst()) address = it.getString(0) ?: "" }
+        }
+        ctx.go(
+            Intent(Intent.ACTION_SENDTO, Uri.parse("mailto:" + Uri.encode(address)))
+                .putExtra(Intent.EXTRA_SUBJECT, subject)
+                .putExtra(Intent.EXTRA_TEXT, body)
+        )
+        return if (to.isNotBlank() && address.isEmpty()) "The mail is written, but I don't have an email address for $to. Add it and press send."
+        else "The mail is ready. Check it and press send."
+    }
+
+    fun openUrl(ctx: Context, url: String) = ctx.go(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
 
     // ---------------------------------------------------------------- web & media
 

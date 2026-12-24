@@ -49,7 +49,10 @@ With a laptop instead: open the `Boba` folder in Android Studio → Run.
 | take a screenshot · lock the phone | Android 9+ |
 | battery · time · date · help | Info |
 
-Anything else → AI brain (or Google search if no key).
+Anything else → the Agent (`Agent.kt`): with the free AI key and phone control on, Boba reads the
+screen, does one step, looks again, and repeats until the job is done. It never presses pay/buy
+buttons, asks before delete/post, and does not read bank, payment or password screens
+(`AgentRules.kt`). No key → Google search.
 
 ## Files
 

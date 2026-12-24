@@ -22,26 +22,53 @@ class CommandEngine(
 ) {
     private val main = Handler(Looper.getMainLooper())
     private val brain = Brain(ctx)
+    private val agent = Agent(ctx, say, hideNova)
+    private var raw = ""
+
+    /** A message counting down to being sent. */
+    private var countdown: Runnable? = null
+    val counting get() = countdown != null
+
+    /** Stops whatever is running: a message about to go, or a job. */
+    fun cancel(): Boolean {
+        if (agent.waitingForAnswer) return false // tapping the mic now means "I'll answer"
+        val was = countdown != null
+        countdown?.let { main.removeCallbacks(it) }
+        countdown = null
+        Agent.stop()
+        return was
+    }
+
+    private fun canDoJobs() = Prefs.aiKey(ctx).isNotBlank() && NovaAccessibilityService.instance != null
 
     /** An action waiting for "yes" (used for messages so a mis-heard word never sends the wrong text). */
     private var pending: (() -> String)? = null
-    val awaitingConfirm get() = pending != null
+    val awaitingConfirm get() = pending != null || agent.waitingForAnswer
 
     private val wake = Regex("^(?:(?:hey|hi|ok|okay)\\s+)?(?:boba|bobba|booba|bubba|baba|bobo|bob a|jarvis)[\\s,!.]*")
-    private val yes = Regex("^(yes|yeah|yep|yup|haan|ha|han|send|send it|confirm|do it|ok|okay|sure|go ahead)\\b.*")
 
     fun handle(raw: String) {
+        this.raw = raw
+        if (agent.waitingForAnswer) { agent.answer(raw); return }
+        cancel()
         val t = raw.lowercase(Locale.ROOT).trim().replace(wake, "").trim().trimEnd('.', '!', '?')
         if (t.isEmpty()) { say("Yes? I'm listening."); return }
 
         pending?.let { action ->
             pending = null
-            say(if (yes.matches(t)) safe(action) else "Okay, cancelled.")
+            say(if (isYes(t)) safe(action) else "Okay, cancelled.")
             return
         }
 
+        // Several steps in one sentence: hand the whole job to the agent.
+        if (AgentRules.isMultiStep(t) && canDoJobs()) { agent.start(raw.trim()); return }
+
         val reply = safe { route(t) }
-        if (reply != null) say(reply) else brain.ask(raw.trim(), say)
+        when {
+            reply != null -> say(reply)
+            canDoJobs() -> agent.start(raw.trim())
+            else -> brain.ask(raw.trim(), say)
+        }
     }
 
     private fun <T> safe(block: () -> T): T = try {
@@ -70,6 +97,20 @@ class CommandEngine(
         if (Regex("\\b(what|tell)\\b.*\\b(date|day)\\b|today'?s date").containsMatchIn(t))
             return "Today is " + SimpleDateFormat("EEEE, d MMMM", Locale.ENGLISH).format(Date()) + "."
         if ("battery" in t) return Actions.battery(ctx)
+
+        // ---- mail & "open X and write Y" (these work without the AI)
+        AgentRules.mail(t)?.let { g ->
+            return Actions.composeMail(ctx, g.to, AgentRules.original(raw, g.subject), AgentRules.original(raw, g.body))
+        }
+        AgentRules.openAndType(t)?.let { g ->
+            if (NovaAccessibilityService.instance == null) return screen("") { null }
+            val opened = Actions.openApp(ctx, g.app)
+            main.postDelayed({
+                val ok = NovaAccessibilityService.instance?.typeText(AgentRules.original(raw, g.text)) == true
+                say(if (ok) "I wrote it. Check it and press send." else "The app is open, but I couldn't find the text box.")
+            }, 3000)
+            return opened
+        }
 
         // ---- messages: "message rahul saying I'm on the way", "whatsapp mom hi", "sms papa call me", "tell priya that I'll be late"
         m(t, "^(?:send |write )?(?:a |an )?(whatsapp|message|msg|text|sms)(?: message)?(?: to)? (.+)$")?.let { g ->
@@ -158,12 +199,21 @@ class CommandEngine(
         return words[0] to words.drop(1).joinToString(" ")
     }
 
-    private fun prepareMessage(name: String, msg: String, channel: Channel): String {
+    private fun prepareMessage(name: String, spoken: String, channel: Channel): String {
+        val msg = AgentRules.original(raw, spoken)
         val contact = Actions.resolveContact(ctx, name)
         val app = if (channel == Channel.SMS) "a text" else "a WhatsApp"
-        pending = {
+        val go = {
             if (channel == Channel.SMS) Actions.sendSms(ctx, contact, msg) else Actions.sendWhatsApp(ctx, contact, msg)
         }
+        // Sure about the person: no question, just a short moment to stop it. Not sure: ask.
+        if (contact.sure) {
+            val r = Runnable { countdown = null; say(safe(go)) }
+            countdown = r
+            main.postDelayed(r, (2000L + 55L * msg.length).coerceAtMost(7000L))
+            return "Sending ${contact.name}: $msg. Tap the mic to stop."
+        }
+        pending = go
         return "Send $app to ${contact.name}: \"$msg\"? Say yes to confirm."
     }
 
@@ -187,6 +237,9 @@ class CommandEngine(
     }
 
     companion object {
+        private val yes = Regex("^(yes|yeah|yep|yup|haan|ha|han|send|send it|confirm|do it|ok|okay|sure|go ahead)\\b.*")
+        fun isYes(t: String) = yes.matches(t.lowercase(Locale.ROOT).trim())
+
         const val HELP = """Here's what I can do:
 • open WhatsApp / camera / any app
 • call Mom · call 98765 43210
@@ -202,6 +255,10 @@ class CommandEngine(
 • scroll down · tap Send · type hello · read the screen
 • take a screenshot · lock the phone
 • battery · time · date
-Anything else goes to the AI brain (add a free key with the AI brain button)."""
+• write a mail to Rahul about drawing saying please check it
+• open Claude and write hello
+With the free AI key and phone control on, I also do whole jobs:
+• open Instagram and search CNC machining and open the first page
+Say "Hey Boba" or press STOP to interrupt me."""
     }
 }

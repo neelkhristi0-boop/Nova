@@ -13,64 +13,77 @@ object Prefs {
     fun setAiKey(ctx: Context, key: String) = p(ctx).edit().putString("ai_key", key).apply()
     fun wakeEnabled(ctx: Context) = p(ctx).getBoolean("wake", false)
     fun setWakeEnabled(ctx: Context, on: Boolean) = p(ctx).edit().putBoolean("wake", on).apply()
-    fun aiModel(ctx: Context) = p(ctx).getString("ai_model", "gemini-2.5-flash") ?: "gemini-2.5-flash"
 }
 
-/**
- * Optional AI for open questions, explanations and code help.
- * No key = Boba still works fully for commands, and falls back to a Google search.
- */
+/** One call to Google's free Gemini API. Fastest model first; if one is busy, used up or retired, the next is tried. */
+object Gemini {
+    private val models = listOf("gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.8-flash", "gemini-3.6-flash")
+    @Volatile private var good = 0
+
+    fun ask(ctx: Context, system: String, prompt: String, json: Boolean = false): String {
+        val key = Prefs.aiKey(ctx)
+        if (key.isBlank()) throw NovaException("I need the free AI key for that. Tap AI brain and paste it.")
+        val body = JSONObject()
+            .put("systemInstruction", JSONObject().put("parts", part(system)))
+            .put("contents", JSONArray().put(JSONObject().put("role", "user").put("parts", part(prompt))))
+        if (json) body.put("generationConfig", JSONObject().put("responseMimeType", "application/json"))
+        val bytes = body.toString().toByteArray()
+
+        var last = 0
+        for (k in models.indices) {
+            val n = (good + k) % models.size
+            val conn = (URL("https://generativelanguage.googleapis.com/v1beta/models/${models[n]}:generateContent")
+                .openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 10_000
+                readTimeout = 30_000
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json")
+                setRequestProperty("x-goog-api-key", key)
+            }
+            try {
+                conn.outputStream.use { it.write(bytes) }
+                last = conn.responseCode
+                if (last in 200..299) {
+                    val text = answerIn(conn.inputStream.bufferedReader().use { it.readText() })
+                    if (text.isNotBlank()) { good = n; return text }
+                    continue
+                }
+                val err = conn.errorStream?.bufferedReader()?.use { it.readText() } ?: ""
+                if ("API_KEY_INVALID" in err || last == 401) throw NovaException("The AI key isn't valid. Tap AI brain and paste it again.")
+            } catch (e: java.io.IOException) {
+                throw NovaException("I can't reach the internet right now.")
+            } finally {
+                conn.disconnect()
+            }
+        }
+        throw NovaException(if (last == 429) "The free AI limit is used up for now. Try again in a minute." else "The AI didn't answer (error $last).")
+    }
+
+    private fun part(t: String) = JSONArray().put(JSONObject().put("text", t))
+
+    private fun answerIn(reply: String): String {
+        val parts = JSONObject(reply).optJSONArray("candidates")?.optJSONObject(0)
+            ?.optJSONObject("content")?.optJSONArray("parts") ?: return ""
+        return (0 until parts.length()).map { parts.getJSONObject(it) }
+            .filter { !it.optBoolean("thought") }.joinToString("") { it.optString("text") }.trim()
+    }
+}
+
+/** Answers questions when phone control is off (then the Agent can't work). No key = Google search. */
 class Brain(private val ctx: Context) {
-
-    private val history = ArrayDeque<JSONObject>()
-
     private val persona = """You are Boba, a fast personal voice assistant on the user's Android phone.
-Answer in 1-3 short spoken sentences unless asked for detail. No markdown, no emojis.
-If asked for code, give it plainly and keep it short."""
+Answer in 1-3 short spoken sentences unless asked for detail. No markdown, no emojis. Use the user's language.
+You cannot act on the phone right now. If asked to do something on it, say: turn on phone control in Boba first."""
 
     fun ask(question: String, reply: (String) -> Unit) {
-        val key = Prefs.aiKey(ctx)
-        if (key.isBlank()) {
-            reply(Actions.webSearch(ctx, question) + " Add a free AI key with the AI brain button and I can answer things like this myself.")
+        if (Prefs.aiKey(ctx).isBlank()) {
+            reply(Actions.webSearch(ctx, question) + " Add the free AI key with the AI brain button and I can do this myself.")
             return
         }
         Thread {
-            val answer = try { gemini(key, question) } catch (e: Exception) { "My AI brain didn't respond: ${e.message}" }
-            reply(answer)
+            reply(try { Gemini.ask(ctx, persona, question) } catch (e: NovaException) { e.message!! }
+                catch (e: Exception) { "My AI brain didn't respond: ${e.message}" })
         }.start()
     }
-
-    @Synchronized
-    private fun gemini(key: String, question: String): String {
-        history.addLast(turn("user", question))
-        while (history.size > 12) history.removeFirst()
-
-        val body = JSONObject()
-            .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", persona))))
-            .put("contents", JSONArray(history.toList()))
-
-        val url = URL("https://generativelanguage.googleapis.com/v1beta/models/${Prefs.aiModel(ctx)}:generateContent")
-        val conn = (url.openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            connectTimeout = 10_000
-            readTimeout = 30_000
-            doOutput = true
-            setRequestProperty("Content-Type", "application/json")
-            setRequestProperty("x-goog-api-key", key)
-        }
-        conn.outputStream.use { it.write(body.toString().toByteArray()) }
-        val code = conn.responseCode
-        val text = (if (code in 200..299) conn.inputStream else conn.errorStream).bufferedReader().use { it.readText() }
-        if (code !in 200..299) {
-            history.removeLast()
-            throw Exception("error $code")
-        }
-        val answer = JSONObject(text).getJSONArray("candidates").getJSONObject(0)
-            .getJSONObject("content").getJSONArray("parts").getJSONObject(0).getString("text").trim()
-        history.addLast(turn("model", answer))
-        return answer
-    }
-
-    private fun turn(role: String, text: String) =
-        JSONObject().put("role", role).put("parts", JSONArray().put(JSONObject().put("text", text)))
 }

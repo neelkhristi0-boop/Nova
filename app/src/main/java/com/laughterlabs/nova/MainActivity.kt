@@ -96,7 +96,7 @@ class MainActivity : Activity() {
         NovaNotification.show(this)
         if (Prefs.wakeEnabled(this) && hasMic()) WakeWordService.start(this)
         addLog("Boba", "Online. Say \"Hey Boba\", tap the mic, or type. Say \"help\" for what I can do.")
-        handleIntent(intent)
+        if (savedInstanceState == null) handleIntent(intent)
     }
 
     override fun onResume() {
@@ -122,9 +122,12 @@ class MainActivity : Activity() {
 
     private fun handleIntent(i: Intent?) {
         val wantsListen = i?.getBooleanExtra(EXTRA_LISTEN, false) == true ||
-            i?.action == Intent.ACTION_ASSIST || i?.action == Intent.ACTION_VOICE_COMMAND
+            i?.action == Intent.ACTION_ASSIST || i?.action == Intent.ACTION_VOICE_COMMAND ||
+            // One tap on the Boba icon = start listening at once.
+            (i?.action == Intent.ACTION_MAIN && hasMic())
         if (!wantsListen) return
         i?.removeExtra(EXTRA_LISTEN)
+        engine.cancel() // calling Boba again interrupts the job it was doing
         inConversation = true
         // Greet like a real assistant, then listen. If the voice isn't ready yet, just listen.
         if (ttsReady) mic.postDelayed({ startListening() }, 200) else pendingListen = true
@@ -136,6 +139,7 @@ class MainActivity : Activity() {
     private fun afterReply() {
         when {
             engine.awaitingConfirm -> startListening()
+            engine.counting -> status.text = "Sending… tap the mic to stop."
             endAfterReply -> { endAfterReply = false; endConversation() }
             inConversation && foreground -> startListening()
             else -> endConversation()
@@ -320,7 +324,10 @@ class MainActivity : Activity() {
                 setColor(Color.parseColor("#0B1726"))
                 setStroke(dp(3), cyan)
             }
-            setOnClickListener { if (listening) stopListening() else startListening() }
+            setOnClickListener {
+                if (engine.cancel()) speak("Stopped. Nothing was sent.")
+                else if (listening) stopListening() else startListening()
+            }
         }
         root.addView(mic, LinearLayout.LayoutParams(dp(104), dp(104)).apply {
             gravity = Gravity.CENTER_HORIZONTAL
@@ -450,10 +457,11 @@ class MainActivity : Activity() {
             setText(Prefs.aiKey(this@MainActivity))
         }
         AlertDialog.Builder(this)
-            .setTitle("AI brain (optional)")
-            .setMessage("Commands work offline with no key. For open questions and coding help, paste a free key from aistudio.google.com.")
+            .setTitle("AI brain (free)")
+            .setMessage("With this key Boba can do whole jobs: open apps, search, write and send.\n\n1. Tap Get free key and sign in with Google.\n2. Create API key, copy it, come back and paste it here.\n\nWhile Boba does a job, the text on your screen goes to Google's AI, and on the free plan Google may use it to improve its products. Bank, payment and password screens are never sent.")
             .setView(box)
             .setPositiveButton("Save") { _, _ -> Prefs.setAiKey(this, box.text.toString().trim()) }
+            .setNeutralButton("Get free key") { _, _ -> Actions.openUrl(this, "https://aistudio.google.com/apikey") }
             .setNegativeButton("Cancel", null)
             .show()
     }
