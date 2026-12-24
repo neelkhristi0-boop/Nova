@@ -56,7 +56,11 @@ class NovaAccessibilityService : AccessibilityService() {
 
     // ---------------------------------------------------------------- eyes and hands for the Agent
 
-    class UiNode(val node: AccessibilityNodeInfo, val label: String)
+    class UiNode(val node: AccessibilityNodeInfo, val label: String) {
+        private val seen = node.text?.toString() to node.contentDescription?.toString()
+        /** Lists reuse their rows, so make sure this is still the same button before pressing it. */
+        fun stillSame() = node.refresh() && seen == (node.text?.toString() to node.contentDescription?.toString())
+    }
 
     @Volatile private var lastChange = 0L
     @Volatile private var nodes: List<UiNode> = emptyList()
@@ -104,7 +108,7 @@ class NovaAccessibilityService : AccessibilityService() {
         return out.toString().ifBlank { "(empty screen, use wait)" }
     }
 
-    fun tapNode(n: UiNode) = n.node.refresh() && click(n.node)
+    fun tapNode(n: UiNode) = n.stillSame() && click(n.node)
 
     fun typeInto(n: UiNode, text: String, submit: Boolean): Boolean {
         val f = n.node
@@ -122,7 +126,7 @@ class NovaAccessibilityService : AccessibilityService() {
     fun waitUntilStill(min: Long) {
         val start = System.currentTimeMillis()
         Thread.sleep(min)
-        while (System.currentTimeMillis() - start < 3000 && System.currentTimeMillis() - lastChange < 300) Thread.sleep(60)
+        while (System.currentTimeMillis() - start < 1500 && System.currentTimeMillis() - lastChange < 200) Thread.sleep(60)
     }
 
     // ---- small bar on top of every app: what Boba is doing, tap to STOP

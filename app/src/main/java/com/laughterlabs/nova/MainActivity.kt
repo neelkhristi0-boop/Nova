@@ -54,8 +54,6 @@ class MainActivity : Activity() {
     private var recognizer: SpeechRecognizer? = null
     private var listening = false
     private var utteranceId = 0
-    /** How many times in a row the mic failed to start (busy / audio error). */
-    private var micRetries = 0
     /** Some phones' speech engines reject "en-IN"; then we just use the phone's default language. */
     private var useIndianEnglish = true
 
@@ -63,7 +61,6 @@ class MainActivity : Activity() {
     private var inConversation = false
     private var endAfterReply = false
     private var foreground = false
-    private var pendingListen = false
 
     private val bye = Regex("^(stop|bye|goodbye|good bye|that's all|thats all|that is all|nothing|no thanks|cancel|exit|close)\\b.*")
 
@@ -80,7 +77,7 @@ class MainActivity : Activity() {
         tts = TextToSpeech(this) { code ->
             if (code == TextToSpeech.SUCCESS) {
                 tts.language = Locale("en", "IN")
-                tts.setSpeechRate(1.1f)
+                tts.setSpeechRate(1.25f)
                 ttsReady = true
                 tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(id: String?) {}
@@ -88,7 +85,6 @@ class MainActivity : Activity() {
                     override fun onError(id: String?) { runOnUiThread { afterReply() } }
                     override fun onDone(id: String?) { runOnUiThread { afterReply() } }
                 })
-                if (pendingListen) { pendingListen = false; startListening() }
             }
         }
 
@@ -102,6 +98,7 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         foreground = true
+        active = true
         refreshButtons()
     }
 
@@ -112,7 +109,8 @@ class MainActivity : Activity() {
 
     override fun onStop() {
         super.onStop()
-        if (!listening) endConversation()
+        if (!popupOpen) active = false
+        if (!listening && !popupOpen) endConversation()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -129,8 +127,8 @@ class MainActivity : Activity() {
         i?.removeExtra(EXTRA_LISTEN)
         engine.cancel() // calling Boba again interrupts the job it was doing
         inConversation = true
-        // Greet like a real assistant, then listen. If the voice isn't ready yet, just listen.
-        if (ttsReady) mic.postDelayed({ startListening() }, 200) else pendingListen = true
+        // A tiny pause so the screen is really in front; Android gives background screens a silent mic.
+        mic.postDelayed({ startListening() }, 200)
     }
 
     // ---------------- Conversation flow ----------------
@@ -158,106 +156,201 @@ class MainActivity : Activity() {
     private fun hasMic() = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
 
     /**
-     * Use Google's speech engine explicitly. When Boba is the default assistant, Android points
-     * the "default recognizer" at Boba itself, so we must pick the real one by name.
+     * Every speech engine on this phone, best first. Phones differ a lot in which one accepts Boba, so we try
+     * them one after another and remember the one that worked. When Boba is the default assistant, Android points
+     * the "default" engine at Boba itself, so that one is skipped.
      */
-    private fun recognizerComponent(): ComponentName? {
+    private fun voiceEngines(): List<String> {
         val all = packageManager.queryIntentServices(Intent(RecognitionService.SERVICE_INTERFACE), 0)
             .map { ComponentName(it.serviceInfo.packageName, it.serviceInfo.name) }
             .filter { it.packageName != packageName }
-        return all.firstOrNull { it.packageName == "com.google.android.googlequicksearchbox" }
-            ?: all.firstOrNull { it.packageName.startsWith("com.google") }
-            ?: all.firstOrNull()
+        val list = mutableListOf<String>()
+        val default = Settings.Secure.getString(contentResolver, "voice_recognition_service")
+            ?.let { ComponentName.unflattenFromString(it) }
+        if (default != null && default in all) list += default.flattenToString()
+        all.sortedBy {
+            when {
+                it.packageName == "com.google.android.googlequicksearchbox" -> 0
+                it.packageName.startsWith("com.google") -> 1
+                else -> 2
+            }
+        }.forEach { list += it.flattenToString() }
+        if (Build.VERSION.SDK_INT >= 31 && SpeechRecognizer.isOnDeviceRecognitionAvailable(this)) list += ON_DEVICE
+        val worked = Prefs.voiceEngine(this)
+        return list.distinct().sortedBy { if (it == worked) 0 else 1 }
     }
 
+    /** Engines still to try in this attempt, and why the earlier ones failed. */
+    private var enginesLeft = listOf<String>()
+    private val failures = mutableListOf<String>()
+    private var engineNow = ""
+    /** Each attempt has its own number, so late answers from an old engine are ignored. */
+    private var attempt = 0
+    private var popupOpen = false
+    private var silentTries = 0
+
     private fun startListening() {
-        if (listening) return
+        if (listening || popupOpen) return
         if (!hasMic()) { askPermissions(); return }
-        val comp = recognizerComponent()
-        if (comp == null && !SpeechRecognizer.isRecognitionAvailable(this)) {
-            speak("Speech recognition isn't available. Install or update the Google app.")
-            return
-        }
         if (ttsReady) tts.stop()
         inConversation = true
-        // Free the microphone from the wake-word listener first.
+        // Free the microphone from the "Hey Boba" listener first.
         WakeWordService.conversationActive = true
-        WakeWordService.send(this, WakeWordService.ACTION_PAUSE)
-
-        val rec = recognizer ?: (if (comp != null) SpeechRecognizer.createSpeechRecognizer(this, comp)
-        else SpeechRecognizer.createSpeechRecognizer(this)).also { recognizer = it }
-        rec.setRecognitionListener(listener)
-        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            if (useIndianEnglish) putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN")
-            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-        }
+        val wasBusy = WakeWordService.releaseMic()
         listening = true
         setMicActive(true)
         status.text = "Listening…"
-        mic.postDelayed({ if (listening) rec.startListening(intent) }, if (WakeWordService.running) 700L else 0L)
+        failures.clear()
+        enginesLeft = voiceEngines()
+        mic.postDelayed({ if (listening) nextEngine() }, if (wasBusy) 150L else 0L)
+    }
+
+    private fun nextEngine() {
+        resetRecognizer()
+        val name = enginesLeft.firstOrNull()
+        if (name == null) { voicePopup(); return }
+        enginesLeft = enginesLeft.drop(1)
+        engineNow = name
+        val me = ++attempt
+        try {
+            val rec = if (name == ON_DEVICE && Build.VERSION.SDK_INT >= 31) SpeechRecognizer.createOnDeviceSpeechRecognizer(this)
+            else SpeechRecognizer.createSpeechRecognizer(this, ComponentName.unflattenFromString(name))
+            recognizer = rec
+            rec.setRecognitionListener(Ears(me))
+            rec.startListening(speechIntent())
+        } catch (e: Exception) {
+            engineFailed(me, e.javaClass.simpleName)
+            return
+        }
+        // An engine that never even says "ready" is dead: move on.
+        mic.postDelayed({ if (me == attempt && listening && !ready) engineFailed(me, "no answer") }, 2500)
+    }
+
+    private fun speechIntent() = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+        putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+        putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
+        if (useIndianEnglish) putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN")
+        putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+        putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+        // Answer sooner after you stop talking (engines may ignore this).
+        putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 900L)
+        putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 900L)
+    }
+
+    private fun engineFailed(me: Int, why: String) {
+        if (me != attempt) return
+        failures += "${engineNow.substringBefore('/')}: $why"
+        if (Prefs.voiceEngine(this) == engineNow) Prefs.setVoiceEngine(this, "")
+        nextEngine()
+    }
+
+    /** Last resort that works on nearly every phone: Google's own voice window. */
+    private fun voicePopup() {
+        attempt++
+        listening = false
+        setMicActive(false)
+        try {
+            popupOpen = true
+            @Suppress("DEPRECATION")
+            startActivityForResult(speechIntent().putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak to Boba"), VOICE_POPUP)
+        } catch (e: Exception) {
+            popupOpen = false
+            endConversation()
+            status.text = "Voice isn't working on this phone yet."
+            addLog("Boba", "I couldn't start any voice engine. Update the Google app and \"Speech Recognition & Synthesis\" in Play Store. " +
+                "Details: ${failures.joinToString("; ").ifEmpty { "no engine found" }}")
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(request: Int, result: Int, data: Intent?) {
+        @Suppress("DEPRECATION")
+        super.onActivityResult(request, result, data)
+        if (request != VOICE_POPUP) return
+        popupOpen = false
+        val text = data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()
+        if (text.isNullOrBlank()) endConversation() else onUserText(text)
     }
 
     private fun resetRecognizer() {
+        attempt++
+        ready = false
+        mic.removeCallbacks(quick)
         try { recognizer?.destroy() } catch (e: Exception) {}
         recognizer = null
     }
 
     private fun stopListening() {
-        recognizer?.cancel()
+        resetRecognizer()
         listening = false
         setMicActive(false)
         endConversation()
     }
 
-    private val listener = object : RecognitionListener {
-        override fun onReadyForSpeech(params: Bundle?) { status.text = "Listening…" }
-        override fun onBeginningOfSpeech() {}
+    private var ready = false
+    private var heard = ""
+    /** Short commands ("open WhatsApp") run as soon as the words stop changing, without waiting for the engine. */
+    private val quick = Runnable { if (listening && AgentRules.isQuick(heard)) finish(heard) }
+
+    private fun finish(text: String) {
+        Prefs.setVoiceEngine(this, engineNow)
+        silentTries = 0
+        resetRecognizer()
+        listening = false
+        setMicActive(false)
+        onUserText(text)
+    }
+
+    private inner class Ears(private val me: Int) : RecognitionListener {
+        private val old get() = me != attempt || !listening
+        override fun onReadyForSpeech(params: Bundle?) { if (!old) { ready = true; heard = ""; status.text = "Listening… speak now" } }
+        override fun onBeginningOfSpeech() { if (!old) ready = true }
         override fun onRmsChanged(rmsdB: Float) {
+            if (old) return
             val s = 1f + (rmsdB.coerceIn(0f, 10f) / 40f)
             mic.scaleX = s; mic.scaleY = s
         }
         override fun onBufferReceived(buffer: ByteArray?) {}
-        override fun onEndOfSpeech() { status.text = "Thinking…" }
+        override fun onEndOfSpeech() {
+            if (old) return
+            status.text = "Thinking…"
+            // Some engines go silent here and never answer.
+            mic.postDelayed({ if (!old) { if (heard.isNotBlank()) finish(heard) else engineFailed(me, "no result") } }, 5000)
+        }
         override fun onError(error: Int) {
-            listening = false
-            setMicActive(false)
-            // A recognizer that hit an error often stays broken ("mic does nothing" on the next tap).
-            // Throw it away so the next attempt starts fresh.
-            resetRecognizer()
+            if (old) return
+            if (heard.isNotBlank()) { finish(heard); return } // it did hear you, it only failed at the end
             when (error) {
-                // Silence = conversation over (Gemini does the same).
-                SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> endConversation()
-                // Mic still held by the "Hey Boba" listener or another app: wait and try again (twice).
-                SpeechRecognizer.ERROR_RECOGNIZER_BUSY, SpeechRecognizer.ERROR_AUDIO, SpeechRecognizer.ERROR_CLIENT -> {
-                    if (micRetries++ < 2) mic.postDelayed({ startListening() }, 800)
-                    else { micRetries = 0; endConversation(); status.text = "Mic is busy. Tap the mic to try again." }
+                SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
+                    // Two silent tries in a row usually means this engine gets no sound: use another one next time.
+                    if (++silentTries >= 2) {
+                        silentTries = 0
+                        if (enginesLeft.isNotEmpty()) { engineFailed(me, "heard nothing"); return }
+                    }
+                    stopListening()
+                    status.text = "I didn't hear anything. Tap the mic and speak."
                 }
                 SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED, SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE -> {
-                    if (useIndianEnglish) { useIndianEnglish = false; mic.postDelayed({ startListening() }, 300) }
-                    else endConversation()
+                    if (useIndianEnglish) { useIndianEnglish = false; enginesLeft = listOf(engineNow) + enginesLeft }
+                    engineFailed(me, "language")
                 }
-                SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> {
-                    endConversation(); status.text = "Network issue. Try again."
-                }
-                SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
-                    endConversation(); status.text = "Microphone permission needed."
-                }
-                else -> endConversation()
+                else -> engineFailed(me, "error $error")
             }
         }
         override fun onResults(results: Bundle?) {
-            listening = false
-            micRetries = 0
-            setMicActive(false)
+            if (old) return
             val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
-            if (text.isNullOrBlank()) { endConversation(); return }
-            onUserText(text)
+            val best = if (text.isNullOrBlank()) heard else text
+            if (best.isBlank()) { stopListening(); status.text = "I didn't hear anything. Tap the mic and speak." } else finish(best)
         }
         override fun onPartialResults(partial: Bundle?) {
-            partial?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
-                ?.takeIf { it.isNotBlank() }?.let { status.text = "“$it”" }
+            if (old) return
+            val t = partial?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
+            if (t.isNullOrBlank() || t == heard) return
+            heard = t
+            status.text = "“$t”"
+            mic.removeCallbacks(quick)
+            mic.postDelayed(quick, 600)
         }
         override fun onEvent(eventType: Int, params: Bundle?) {}
     }
@@ -275,8 +368,7 @@ class MainActivity : Activity() {
 
     private fun speak(text: String) {
         addLog("Boba", text)
-        if (ttsReady) tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "u${utteranceId++}")
-        else afterReply()
+        if (!ttsReady || tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "u${utteranceId++}") != TextToSpeech.SUCCESS) afterReply()
     }
 
     // ---------------- UI ----------------
@@ -482,6 +574,7 @@ class MainActivity : Activity() {
         super.onRequestPermissionsResult(code, perms, results)
         NovaNotification.show(this)
         if (Prefs.wakeEnabled(this) && hasMic()) WakeWordService.start(this)
+        if (hasMic()) startListening()
     }
 
     override fun onDestroy() {
@@ -492,5 +585,10 @@ class MainActivity : Activity() {
 
     companion object {
         const val EXTRA_LISTEN = "listen"
+        private const val ON_DEVICE = "on-device"
+        private const val VOICE_POPUP = 7
+        /** True while Boba is really hearing you or has a conversation on screen. */
+        @Volatile var active = false
+            private set
     }
 }

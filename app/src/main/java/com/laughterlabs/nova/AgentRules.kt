@@ -46,6 +46,21 @@ object AgentRules {
     /** "open Claude and write hello" = several steps. "message Rahul saying come and call me" = one. */
     fun isMultiStep(t: String) = !oneAction.containsMatchIn(t) && secondStep.containsMatchIn(t)
 
+    private val quick = Regex(
+        "^(?:(?:open|launch|start) \\S+(?: \\S+)?|(?:turn )?(?:on |off )?(?:the )?(?:flash ?light|torch)(?: on| off)|(?:go )?(?:home|back)|recent apps|(?:show )?notifications|" +
+            "scroll (?:up|down)|volume (?:up|down)|mute|battery|what(?:'s| is) the time|take a screenshot|lock the phone)$",
+    )
+
+    /** Complete short commands that can run before the speech engine is finished. */
+    fun isQuick(spoken: String): Boolean {
+        val t = spoken.lowercase().trim()
+        return quick.matches(t) && !Regex("\\b(and|then|the|my|a)$").containsMatchIn(t)
+    }
+
+    /** "open Instagram and search CNC" -> "instagram": Boba opens it at once while the AI plans the rest. */
+    fun firstApp(t: String): String? =
+        Regex("^(?:open|launch|start) (?:the |my )?(.+?)(?: app)? (?:and|then) ").find(t.lowercase())?.groupValues?.get(1)
+
     data class OpenAndType(val app: String, val text: String)
 
     /** Works without any AI: "open Claude and write a message hello there". */

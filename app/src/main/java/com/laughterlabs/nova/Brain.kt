@@ -11,6 +11,8 @@ object Prefs {
     private fun p(ctx: Context) = ctx.getSharedPreferences("nova", Context.MODE_PRIVATE)
     fun aiKey(ctx: Context) = p(ctx).getString("ai_key", "") ?: ""
     fun setAiKey(ctx: Context, key: String) = p(ctx).edit().putString("ai_key", key).apply()
+    fun voiceEngine(ctx: Context) = p(ctx).getString("voice_engine", "") ?: ""
+    fun setVoiceEngine(ctx: Context, name: String) = p(ctx).edit().putString("voice_engine", name).apply()
     fun wakeEnabled(ctx: Context) = p(ctx).getBoolean("wake", false)
     fun setWakeEnabled(ctx: Context, on: Boolean) = p(ctx).edit().putBoolean("wake", on).apply()
 }
@@ -26,12 +28,14 @@ object Gemini {
         val body = JSONObject()
             .put("systemInstruction", JSONObject().put("parts", part(system)))
             .put("contents", JSONArray().put(JSONObject().put("role", "user").put("parts", part(prompt))))
-        if (json) body.put("generationConfig", JSONObject().put("responseMimeType", "application/json"))
-        val bytes = body.toString().toByteArray()
-
         var last = 0
         for (k in models.indices) {
             val n = (good + k) % models.size
+            // The bigger models think for long by default; the lite ones already use the minimum.
+            val config = JSONObject()
+            if (json) config.put("responseMimeType", "application/json")
+            if ("lite" !in models[n]) config.put("thinkingConfig", JSONObject().put("thinkingLevel", "low"))
+            val bytes = body.put("generationConfig", config).toString().toByteArray()
             val conn = (URL("https://generativelanguage.googleapis.com/v1beta/models/${models[n]}:generateContent")
                 .openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
@@ -53,9 +57,8 @@ object Gemini {
                 if ("API_KEY_INVALID" in err || last == 401) throw NovaException("The AI key isn't valid. Tap AI brain and paste it again.")
             } catch (e: java.io.IOException) {
                 throw NovaException("I can't reach the internet right now.")
-            } finally {
-                conn.disconnect()
             }
+            // Not disconnecting on purpose: the open connection is reused, which makes every next step faster.
         }
         throw NovaException(if (last == 429) "The free AI limit is used up for now. Try again in a minute." else "The AI didn't answer (error $last).")
     }

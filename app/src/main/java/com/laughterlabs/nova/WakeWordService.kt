@@ -52,6 +52,16 @@ class WakeWordService : Service(), RecognitionListener {
             ctx.stopService(Intent(ctx, WakeWordService::class.java))
         }
 
+        @Volatile private var live: WakeWordService? = null
+
+        /** Gives the mic free right now (main thread). Returns true if it was in use. */
+        fun releaseMic(): Boolean {
+            val s = live ?: return false
+            val busy = s.speech != null
+            s.pauseListening()
+            return busy
+        }
+
         fun send(ctx: Context, action: String) {
             if (running) ctx.startService(Intent(ctx, WakeWordService::class.java).setAction(action))
         }
@@ -81,6 +91,7 @@ class WakeWordService : Service(), RecognitionListener {
             return
         }
         running = true
+        live = this
         Thread { loadModel() }.start()
         main.postDelayed(watchdog, 20_000)
     }
@@ -95,6 +106,7 @@ class WakeWordService : Service(), RecognitionListener {
 
     override fun onDestroy() {
         running = false
+        live = null
         main.removeCallbacksAndMessages(null)
         pauseListening()
         model?.close()
@@ -214,6 +226,10 @@ class WakeWordService : Service(), RecognitionListener {
         lastTrigger = now
         pauseListening()
         conversationActive = true
+        // If Boba's screen did not come up, go back to listening instead of staying deaf.
+        main.postDelayed({
+            if (conversationActive && !MainActivity.active) { conversationActive = false; resumeListening() }
+        }, 5_000)
 
         // Best: open as the system assistant (allowed from the background).
         NovaVoiceInteractionService.instance?.let {

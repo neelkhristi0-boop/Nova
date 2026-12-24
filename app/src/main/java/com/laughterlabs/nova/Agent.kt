@@ -21,6 +21,7 @@ class Agent(
 
         private const val RULES = """You are Boba, a fast voice assistant controlling the user's Android phone.
 Finish the user's TASK. Each turn you get what was done so far and the current SCREEN. Reply with ONE JSON object and nothing else:
+{"steps":[ ... ]}  with 1 to 4 steps from this list, done in order. Put several steps together whenever they all use the current SCREEN (for example type, then tap Send). Stop the list where you need to see the new screen.
 {"action":"open_app","text":"app name"}
 {"action":"open_url","text":"https://..."}
 {"action":"tap","id":5}
@@ -66,6 +67,15 @@ Rules:
     private fun loop(me: Int, task: String, log: StringBuilder): String? {
         var hidden = false
         var approved = ""
+        // No need to ask the AI for the obvious first step.
+        AgentRules.firstApp(task)?.let { app ->
+            val svc = NovaAccessibilityService.instance ?: return@let
+            hideNova(); hidden = true
+            svc.banner("Opening $app")
+            val ok = try { Actions.openApp(svc, app); true } catch (e: NovaException) { false }
+            log.append("0. open_app \"$app\" -> ${if (ok) "ok" else "FAILED"}\n")
+            svc.waitUntilStill(500)
+        }
         for (step in 1..MAX_STEPS) {
             if (me != job) return null
             val svc = NovaAccessibilityService.instance ?: throw NovaException("Phone control got switched off, so I stopped.")
@@ -79,7 +89,10 @@ Rules:
                 append("TASK: ").append(task).append("\n\nDONE SO FAR:\n").append(log.ifEmpty { "nothing" })
                 append("\n\nSCREEN").append(if (hidden) " (app ${svc.currentPackage()})" else "").append(":\n").append(screen)
             }
-            val a = JSONObject(AgentRules.jsonIn(Gemini.ask(ctx, RULES, prompt, json = true)))
+            val reply = JSONObject(AgentRules.jsonIn(Gemini.ask(ctx, RULES, prompt, json = true)))
+            val steps = reply.optJSONArray("steps") ?: org.json.JSONArray().put(reply)
+            for (n in 0 until steps.length()) {
+            val a = steps.getJSONObject(n)
             if (me != job) return null
 
             val action = a.optString("action")
@@ -89,10 +102,10 @@ Rules:
             if (action == "ask") {
                 val reply = askUser(me, text) ?: return null
                 log.append("$step. asked \"$text\", user said \"$reply\"\n")
-                continue
+                break
             }
 
-            if (!hidden) { hideNova(); hidden = true; Thread.sleep(350) }
+            if (!hidden) { hideNova(); hidden = true; Thread.sleep(200) }
 
             val node = if (action == "tap" || action == "type") svc.node(a.optInt("id", -1)) else null
             val label = node?.label ?: text
@@ -107,7 +120,7 @@ Rules:
                     if (!CommandEngine.isYes(reply)) return "Okay, I stopped there."
                     approved = label
                     log.append("$step. user approved pressing \"$label\"; press it now\n")
-                    continue
+                    break
                 }
                 AgentRules.Tap.OK -> {}
             }
@@ -124,7 +137,9 @@ Rules:
                 else -> false
             }
             log.append("$step. $action \"${label.take(80)}\"${if (action == "type") " text \"${text.take(80)}\"" else ""} -> ${if (ok) "ok" else "FAILED"}\n")
-            svc.waitUntilStill(if (action.startsWith("open")) 900 else 250)
+            svc.waitUntilStill(if (action.startsWith("open")) 500 else 150)
+            if (!ok || AgentRules.isPrivateApp(svc.currentPackage())) break
+            }
         }
         return "This is taking too many steps, so I stopped. Tell me the next part."
     }

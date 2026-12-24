@@ -39,4 +39,12 @@ class AgentRulesTest {
     }
     @Test fun keepsCapitals() = assertEquals("I am at GIDC", AgentRules.original("Message Rahul saying I am at GIDC", "i am at gidc"))
     @Test fun findsJson() = assertEquals("{\"a\":1}", AgentRules.jsonIn("```json\n{\"a\":1}\n```"))
+    @Test fun quick() {
+        for (t in listOf("open WhatsApp", "open google maps", "flashlight on", "go back", "scroll down", "volume up")) assertTrue(t, AgentRules.isQuick(t))
+        for (t in listOf("open claude and", "open the", "message rahul hi", "call rahul", "search cnc")) assertFalse(t, AgentRules.isQuick(t))
+    }
+    @Test fun firstApp() {
+        assertEquals("instagram", AgentRules.firstApp("Open Instagram and search CNC"))
+        assertNull(AgentRules.firstApp("open instagram"))
+    }
 }
