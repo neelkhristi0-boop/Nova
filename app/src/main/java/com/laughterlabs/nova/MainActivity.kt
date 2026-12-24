@@ -171,6 +171,7 @@ class MainActivity : Activity() {
         all.sortedBy {
             when {
                 it.packageName == "com.google.android.googlequicksearchbox" -> 0
+                it.packageName == "com.google.android.as" -> 3 // live-captions engine, not meant for other apps
                 it.packageName.startsWith("com.google") -> 1
                 else -> 2
             }
